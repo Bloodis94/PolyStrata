@@ -662,7 +662,7 @@ private:
                     f->give(i, nullptr);
                     break;
                 }
-                auto buf = std::make_shared<std::vector<uint8_t>>(meta.len);
+                auto buf = make_rows(meta.len);
                 const int fd = seg_fd(meta.seg, false);
                 const bool ok = fd >= 0 && pread_all(fd, buf->data(), buf->size(), meta.off) &&
                                 xxh64(buf->data(), buf->size(), kSeedSum) == meta.sum;

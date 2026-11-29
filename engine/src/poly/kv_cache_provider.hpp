@@ -36,8 +36,26 @@ struct Description {
     uint32_t grain = 128;       ///< tokens of a block
 };
 
+/// Bytes of a block's rows, made without being cleared: a block of Tiel's is 2.88 MB, and clearing it cost a pass
+/// over memory that the copy filling it makes anyway.
+class RowBuffer {
+public:
+    explicit RowBuffer(size_t n) : p_(new uint8_t[n]), n_(n) {}
+    uint8_t* data() { return p_.get(); }
+    const uint8_t* data() const { return p_.get(); }
+    size_t size() const { return n_; }
+    const uint8_t* begin() const { return p_.get(); }
+    const uint8_t* end() const { return p_.get() + n_; }
+    bool operator==(const RowBuffer& o) const { return n_ == o.n_ && std::memcmp(p_.get(), o.p_.get(), n_) == 0; }
+    bool operator!=(const RowBuffer& o) const { return !(*this == o); }
+
+private:
+    std::unique_ptr<uint8_t[]> p_;
+    size_t n_;
+};
 /// The rows of a block in RAM, grain * row_bytes long.  Shared, never written once made.
-using Rows = std::shared_ptr<const std::vector<uint8_t>>;
+using Rows = std::shared_ptr<const RowBuffer>;
+inline std::shared_ptr<RowBuffer> make_rows(size_t n) { return std::make_shared<RowBuffer>(n); }
 
 /// Node flags (one byte of the node's metadata).
 enum : uint8_t {

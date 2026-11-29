@@ -41,7 +41,7 @@ static std::vector<int32_t> tokens(size_t n, uint32_t seed) {
 
 // the rows a block "has": a function of its id, so a block read back can be checked
 static Rows rows_of(const BlockId& b) {
-    auto v = std::make_shared<std::vector<uint8_t>>(kBlock);
+    auto v = make_rows(kBlock);
     std::mt19937_64 g(b.lo ^ b.hi);
     for (size_t i = 0; i < kBlock; i += 8) {
         const uint64_t x = g();
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
         c->put(ids[0], {}, 0, 0, rows_of(ids[5]));
         CHECK(fetch_ok(*c, {ids[0]}));
         // a put of the wrong size is refused
-        c->put(BlockId{1, 2}, {}, 0, 0, std::make_shared<std::vector<uint8_t>>(kBlock - 1));
+        c->put(BlockId{1, 2}, {}, 0, 0, make_rows(kBlock - 1));
         CHECK(!c->has(BlockId{1, 2}));
     }
 
