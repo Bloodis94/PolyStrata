@@ -41,6 +41,7 @@ public:
         uint64_t disk_fetches = 0;
         double match_ms = 0, fetch_ms = 0, replay_ms = 0, tip_save_ms = 0, tip_save2_ms = -1;
         int64_t cost_tip = -1, cost_replay = -1;
+        int64_t seen = -1;   // STRATA_BLOCK_SEEN: the longest prefix shared with an earlier sequence
         size_t put_blocks = 0, put_from_replay = 0, inline_put_blocks = 0;
         double put_ms = 0, inline_put_ms = 0;
         // STRATA_BLOCK_VERIFY=1
@@ -55,6 +56,7 @@ public:
         tip_.resize(e_.state_bytes());
         verify_ = std::getenv("STRATA_BLOCK_VERIFY") && std::string(std::getenv("STRATA_BLOCK_VERIFY")) == "1";
         no_tip_ = std::getenv("STRATA_BLOCK_NO_TIP") && std::string(std::getenv("STRATA_BLOCK_NO_TIP")) == "1";
+        seen_on_ = std::getenv("STRATA_BLOCK_SEEN") && std::string(std::getenv("STRATA_BLOCK_SEEN")) == "1";
         tip_twice_ = std::getenv("STRATA_BLOCK_TIP_TWICE") && std::string(std::getenv("STRATA_BLOCK_TIP_TWICE")) == "1";
     }
 
@@ -147,6 +149,9 @@ public:
                      (unsigned long long) st.disk_nodes, st.disk_bytes / 1048576.0, (unsigned long long) st.queued,
                      (unsigned long long) st.from_replay, (unsigned long long) st.put_dropped,
                      (unsigned long long) st.write_errors);
+        if (rep_.seen >= 0)
+            std::fprintf(log_, "strata-poly: block cache: seen: %lld of the %lld tokens were in an earlier sequence\n",
+                         (long long) rep_.seen, (long long) rep_.n);
         if (rep_.tip_save2_ms >= 0)
             std::fprintf(log_, "strata-poly: block cache: tip state saved again at once in %.1f ms\n", rep_.tip_save2_ms);
         if (rep_.verified)
@@ -181,13 +186,16 @@ private:
     FILE* log_;
     size_t row_;
     int64_t grain_;
-    bool verify_ = false, tip_twice_ = false, no_tip_ = false;   // STRATA_BLOCK_VERIFY, _TIP_TWICE, _NO_TIP
+    bool verify_ = false, tip_twice_ = false, no_tip_ = false, seen_on_ = false;   // STRATA_BLOCK_VERIFY, _TIP_TWICE, _NO_TIP
 
     std::vector<int32_t> seq_;        // the live sequence: its rows are in the engine
     bool state_ok_ = true;            // the engine's state is the one at the end of seq_
     int64_t approx_from_ = -1;        // rows of seq_ from here on came from a rebuilt state (-1: none)
     std::vector<uint8_t> zero_, tip_, stash_;
     int64_t tip_pos_ = -1, tip_approx_ = -1;
+    // STRATA_BLOCK_SEEN=1, a measure only: the sequences before (prompt and answer), to say how many tokens of a
+    // request no earlier one had
+    std::vector<std::vector<int32_t>> seen_;
     bool tip_ok_ = false;
     Report rep_;
 };
@@ -197,6 +205,10 @@ int64_t BlockResume<E>::resume(const std::vector<int32_t>& ids) {
     rep_ = Report{};
     const int64_t n = (int64_t) ids.size();
     rep_.n = n;
+    if (seen_on_) {
+        rep_.seen = 0;
+        for (const auto& q : seen_) rep_.seen = std::max(rep_.seen, common(q, ids));
+    }
     const int64_t cap = std::max<int64_t>(0, n - 1);   // a token to read is left, for the logits
     const int64_t len = (int64_t) seq_.size();
     const int64_t c = common(seq_, ids);
@@ -329,6 +341,17 @@ void BlockResume<E>::commit() {
     const std::vector<kvc::BlockId> chain = p_.chain(seq_.data(), (size_t) (blocks * grain_));
     for (int64_t j = 0; j < blocks; ++j) rep_.put_blocks += put_block(chain, j) ? 1 : 0;
     rep_.put_ms = ms_since(t0);
+    if (seen_on_) {
+        // the sequence, unless one before it holds it whole; ones it holds whole go
+        const auto holds = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+            return a.size() >= b.size() && std::equal(b.begin(), b.end(), a.begin());
+        };
+        if (std::none_of(seen_.begin(), seen_.end(), [&](const auto& q) { return holds(q, seq_); })) {
+            seen_.erase(std::remove_if(seen_.begin(), seen_.end(), [&](const auto& q) { return holds(seq_, q); }),
+                        seen_.end());
+            seen_.push_back(seq_);
+        }
+    }
 }
 
 template<class E>
