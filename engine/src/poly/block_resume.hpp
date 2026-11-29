@@ -41,8 +41,8 @@ public:
         uint64_t disk_fetches = 0;
         double match_ms = 0, fetch_ms = 0, replay_ms = 0, tip_save_ms = 0, tip_save2_ms = -1;
         int64_t cost_tip = -1, cost_replay = -1;
-        size_t put_blocks = 0, put_from_replay = 0;
-        double put_ms = 0;
+        size_t put_blocks = 0, put_from_replay = 0, inline_put_blocks = 0;
+        double put_ms = 0, inline_put_ms = 0;
         // STRATA_BLOCK_VERIFY=1
         int verified = 0;              // 1 checked
         size_t blocks_same = 0, blocks_checked = 0;
@@ -88,7 +88,21 @@ public:
         tip_approx_ = approx_from_;
     }
     void inside(int64_t, int64_t, std::vector<std::pair<int64_t, uint8_t*>>& out) { out.clear(); }
-    void read(const int32_t* t, int64_t n) { seq_.insert(seq_.end(), t, t + n); }
+    /// The engine read these tokens (the prompt's, or the answer's as it goes).  A block they complete goes to the
+    /// cache now, inside the read's time: after a long prompt the copies from the card held the next request up
+    /// (237 blocks after a 30K prompt: 569 ms).
+    void read(const int32_t* t, int64_t n) {
+        const int64_t had = (int64_t) seq_.size() / grain_;
+        seq_.insert(seq_.end(), t, t + n);
+        const int64_t now = (int64_t) seq_.size() / grain_;
+        if (now <= had) return;
+        const Clock::time_point t0 = Clock::now();
+        const std::vector<kvc::BlockId> chain = p_.chain(seq_.data(), (size_t) (now * grain_));
+        size_t put = 0;
+        for (int64_t j = had; j < now; ++j) put += put_block(chain, j) ? 1 : 0;
+        rep_.inline_put_blocks += put;
+        rep_.inline_put_ms += ms_since(t0);
+    }
     /// A read was given up: the rows of seq_ are good, the state is not.
     int64_t rewind() {
         state_ok_ = false;
@@ -121,14 +135,14 @@ public:
         std::fprintf(log_,
                      "strata-poly: block cache: way=%s n=%lld r=%lld s=%lld cache=%lld live=%lld replay=%lld read=%lld "
                      "cost_tip=%lld cost_replay=%lld | match %.2f ms, fetch %.1f ms (%zu blocks, %llu from disk), "
-                     "replay %.1f ms, read %.1f ms, tip_save %.1f ms | put %zu blocks (%zu after a replay) in %.1f ms | "
+                     "replay %.1f ms, read %.1f ms, tip_save %.1f ms | put %zu blocks (%zu after a replay) in %.1f ms, during the read %zu in %.1f ms | "
                      "tree %llu nodes, %llu in RAM (%.0f MiB), %llu on disk (%.0f MiB), %llu queued, %llu after a "
                      "replay, %llu dropped, %llu write errors\n",
                      rep_.way, (long long) rep_.n, (long long) rep_.r, (long long) rep_.s, (long long) rep_.from_cache,
                      (long long) rep_.from_live, (long long) rep_.replayed, (long long) (rep_.n - rep_.r),
                      (long long) rep_.cost_tip, (long long) rep_.cost_replay, rep_.match_ms, rep_.fetch_ms,
                      rep_.blocks_fetched, (unsigned long long) rep_.disk_fetches, rep_.replay_ms, read_ms,
-                     rep_.tip_save_ms, rep_.put_blocks, rep_.put_from_replay, rep_.put_ms,
+                     rep_.tip_save_ms, rep_.put_blocks, rep_.put_from_replay, rep_.put_ms, rep_.inline_put_blocks, rep_.inline_put_ms,
                      (unsigned long long) st.nodes, (unsigned long long) st.ram_nodes, st.ram_bytes / 1048576.0,
                      (unsigned long long) st.disk_nodes, st.disk_bytes / 1048576.0, (unsigned long long) st.queued,
                      (unsigned long long) st.from_replay, (unsigned long long) st.put_dropped,
@@ -152,6 +166,7 @@ private:
         while (i < n && a[i] == b[i]) ++i;
         return (int64_t) i;
     }
+    bool put_block(const std::vector<kvc::BlockId>& chain, int64_t j);
     void read_tokens(const int32_t* t, int64_t n) {
         for (int64_t i = 0; i < n;) {
             const int64_t m = std::min<int64_t>(n - i, e_.max_read());
@@ -312,16 +327,19 @@ void BlockResume<E>::commit() {
     const int64_t blocks = (int64_t) seq_.size() / grain_;
     if (blocks == 0) return;
     const std::vector<kvc::BlockId> chain = p_.chain(seq_.data(), (size_t) (blocks * grain_));
-    for (int64_t j = 0; j < blocks; ++j) {
-        if (p_.has(chain[(size_t) j])) continue;
-        auto rows = std::make_shared<std::vector<uint8_t>>((size_t) grain_ * row_);
-        e_.save_rows(j * grain_, grain_, rows->data());
-        const uint8_t flags = approx_from_ >= 0 && (j + 1) * grain_ > approx_from_ ? kvc::kFromReplay : 0;
-        p_.put(chain[(size_t) j], j ? chain[(size_t) j - 1] : kvc::BlockId{}, (uint32_t) j, flags, std::move(rows));
-        ++rep_.put_blocks;
-        rep_.put_from_replay += flags ? 1 : 0;
-    }
+    for (int64_t j = 0; j < blocks; ++j) rep_.put_blocks += put_block(chain, j) ? 1 : 0;
     rep_.put_ms = ms_since(t0);
+}
+
+template<class E>
+bool BlockResume<E>::put_block(const std::vector<kvc::BlockId>& chain, int64_t j) {
+    if (p_.has(chain[(size_t) j])) return false;
+    auto rows = kvc::make_rows((size_t) grain_ * row_);
+    e_.save_rows(j * grain_, grain_, rows->data());
+    const uint8_t flags = approx_from_ >= 0 && (j + 1) * grain_ > approx_from_ ? kvc::kFromReplay : 0;
+    p_.put(chain[(size_t) j], j ? chain[(size_t) j - 1] : kvc::BlockId{}, (uint32_t) j, flags, std::move(rows));
+    rep_.put_from_replay += flags ? 1 : 0;
+    return true;
 }
 
 }  // namespace strata::poly
