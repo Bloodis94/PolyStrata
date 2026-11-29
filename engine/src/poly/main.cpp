@@ -5,6 +5,8 @@
 //
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
+#include "block_cache.hpp"
+#include "block_resume.hpp"
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "sampler.hpp"
@@ -461,6 +463,9 @@ struct Session {
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
+    // --block-cache: the block tree and the path that resumes from it, in place of the conversation cache
+    std::unique_ptr<strata::kvc::KvCacheProvider> block_cache;
+    std::unique_ptr<strata::poly::BlockResume<Engine>> blocks;
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
         const uint64_t clamped = (uint64_t) std::max<int64_t>(mib, 0);
@@ -532,6 +537,9 @@ struct Session {
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false) {
+        if (blocks)
+            return generate_on(*blocks, ids, pictures, pad, turn_at, max_new, s, stop, on_token, on_progress, between,
+                               prefill_only);
         return generate_on(kept, ids, pictures, pad, turn_at, max_new, s, stop, on_token, on_progress, between,
                            prefill_only);
     }
@@ -1581,6 +1589,13 @@ int serve(Session& ss) {
         }
         // A refusal is in the session protocol's own words: a bare ERR is a reply out of step there, and the server
         // ended this engine for it (issue 114).
+        // --block-cache keeps no conversation and no pin: session files are not its
+        if (ss.blocks && (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0 || line.rfind("PIN", 0) == 0 ||
+                          line.rfind("UNPIN", 0) == 0)) {
+            std::printf("SERR invalid 0 --block-cache does not take session files or pins\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
             const bool save = line[0] == 'S';
             if (!session_file(ss, save, line.substr(save ? 5 : 8), !slots.empty())) return 1;
@@ -1790,7 +1805,8 @@ int serve(Session& ss) {
             continue;
         }
         std::string wrong;
-        if (file.empty()) pictures = Pictures{};
+        if (ss.blocks && !file.empty()) wrong = "--block-cache does not take pictures";
+        else if (file.empty()) pictures = Pictures{};
         else if (!engine.sees()) wrong = "this model does not read pictures";
         else wrong = take_pictures(file, pad, engine.n_embd(), ids, pictures, img_keys);
         if (!wrong.empty()) {
@@ -1888,6 +1904,7 @@ int serve(Session& ss) {
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
             try { engine.end_read(); } catch (const std::exception&) {}
+            if (ss.blocks) ss.blocks->drop();
             try { engine.reset(); } catch (const std::exception&) {}
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
@@ -1914,6 +1931,16 @@ int serve(Session& ss) {
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
+        // --block-cache: the request's new whole blocks to the cache (a copy from the card; the disk is the cache's
+        // thread's), then the request's line
+        if (ss.blocks) {
+            try {
+                ss.blocks->commit();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: block cache: the copy of the new blocks failed: %s\n", e.what());
+            }
+            ss.blocks->say(r.prompt_ms);
+        }
         engine.trim();
         ss.kept.release();
         if (admit >= 0) {
@@ -2284,6 +2311,12 @@ void usage() {
                  "                         0 = a prompt is read from its start unless it goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
+                 "  --block-cache DIR      in place of the conversation cache: a tree of 128-token blocks of\n"
+                 "                         attention rows, in RAM and in DIR (kept across runs); a request resumes\n"
+                 "                         from it by replaying --replay-tokens tokens to rebuild the state\n"
+                 "  --block-cache-mib N    RAM for the blocks (default 8192)\n"
+                 "  --block-cache-disk-mib N   disk for the blocks (default 8192)\n"
+                 "  --replay-tokens K      tokens read again to rebuild the state (default 128)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
                  "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
                  "                         once loaded, above the floor below, at most 8192)\n"
@@ -2416,6 +2449,8 @@ int main(int argc, char** argv) {
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
+    std::string block_dir;                                    // --block-cache
+    long long block_mib = 8192, block_disk_mib = 8192, replay_tokens = 128;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2446,6 +2481,10 @@ int main(int argc, char** argv) {
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
+        else if (a == "--block-cache") block_dir = val();
+        else if (a == "--block-cache-mib") block_mib = std::atoll(val());
+        else if (a == "--block-cache-disk-mib") block_disk_mib = std::atoll(val());
+        else if (a == "--replay-tokens") replay_tokens = std::atoll(val());
         else if (a == "--pin-dir") pin_dir = val();
         else if (a == "--pin-cache-mib") cache.o.pin_mib = std::atoll(val());
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
@@ -2601,6 +2640,28 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+    if (!block_dir.empty()) {
+        if (!want_serve) {
+            std::fprintf(stderr, "strata-poly: --block-cache is for --serve\n");
+            return 2;
+        }
+        if (o.batch > 0) {
+            std::fprintf(stderr, "strata-poly: --block-cache does not take --batch (one sequence at a time)\n");
+            return 2;
+        }
+        if (!pinned.empty() || !pin_dir.empty()) {
+            std::fprintf(stderr, "strata-poly: --block-cache does not take --pinned-session or --pin-dir\n");
+            return 2;
+        }
+        if (block_mib < 0 || block_disk_mib < 0 || replay_tokens < 0) {
+            std::fprintf(stderr, "strata-poly: --block-cache-mib, --block-cache-disk-mib and --replay-tokens take 0 "
+                                 "or more\n");
+            return 2;
+        }
+        // the conversation cache stays out of it
+        cache.o.park_mib = 0;
+        cache.park_auto = false;
+    }
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     // The cache moves between prompts too, --expert-swaps 0 or not: it takes a prompt's buffers between reads
@@ -2713,6 +2774,28 @@ int main(int argc, char** argv) {
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+        if (!block_dir.empty()) {
+            strata::kvc::BlockCacheOptions bo;
+            bo.dir = block_dir;
+            bo.ram_bytes = (uint64_t) block_mib << 20;
+            bo.disk_bytes = (uint64_t) block_disk_mib << 20;
+            bo.log = stderr;
+            ss.block_cache = strata::kvc::make_block_cache(bo);
+            char key[160];
+            std::snprintf(key, sizeof key, "strata-poly binds=%016llx kv=%d row_bytes=%zu state_bytes=%zu",
+                          (unsigned long long) session_binds(engine), engine.kv_format(), engine.row_bytes(),
+                          engine.state_bytes());
+            std::string why;
+            if (!ss.block_cache->describe({key, engine.row_bytes(), 128}, why))
+                throw std::runtime_error("--block-cache " + block_dir + ": " + why);
+            ss.blocks = std::make_unique<strata::poly::BlockResume<Engine>>(engine, *ss.block_cache,
+                                                                            (int64_t) replay_tokens, stderr);
+            const size_t nz = ss.blocks->check_zero_state();
+            std::fprintf(stderr, "strata-poly: block cache on: %s, RAM %lld MiB, disk %lld MiB, replay %lld tokens, "
+                                 "%zu bytes a token's rows, %zu bytes of state; after reset() %zu of them are not "
+                                 "zero (the empty state at any place is load_state() of zeros)\n",
+                         key, block_mib, block_disk_mib, replay_tokens, engine.row_bytes(), engine.state_bytes(), nz);
+        }
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
