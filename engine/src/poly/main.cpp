@@ -532,11 +532,29 @@ struct Session {
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false) {
+        return generate_on(kept, ids, pictures, pad, turn_at, max_new, s, stop, on_token, on_progress, between,
+                           prefill_only);
+    }
+    // What the engine's sequence is and where a prompt goes on from: `track` is the conversation cache (kept), or
+    // the --block-cache path's BlockResume.  Both take the same calls.
+    static int64_t replayed_of(const Conversations<Engine>&) { return 0; }
+    template<class T>
+    static int64_t replayed_of(const T& t) { return t.replayed(); }
+    template<class Track, class OnToken, class OnProgress>
+    Result generate_on(Track& track, const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad,
+                       int64_t turn_at, int64_t max_new, const Sampling& s, const std::atomic<bool>& stop,
+                       OnToken on_token, OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
+                       bool prefill_only = false) {
+        Track& kept = track;
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
+        // tokens resume() read again to rebuild a state count as read, not reused
+        const int64_t replayed = replayed_of(kept);
+        r.resume -= replayed;
+        r.read = replayed;
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -558,7 +576,7 @@ struct Session {
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
-        for (int64_t i = r.resume; i < n;) {
+        for (int64_t i = r.resume + replayed; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
                 break;
