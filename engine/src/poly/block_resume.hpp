@@ -222,10 +222,12 @@ int64_t BlockResume<E>::resume(const std::vector<int32_t>& ids) {
 
     const Clock::time_point tm = Clock::now();
     const int64_t c_live = std::min(c, cap);
-    const int64_t blocks = (int64_t) p_.match(ids.data(), (size_t) cap);
+    // all n tokens: a prompt of whole blocks that the cache has whole resumes at n-1 from its last block's rows
+    // (asked of the first n-1 only, that block was not found, and 128 more tokens were read)
+    const int64_t blocks = (int64_t) p_.match(ids.data(), (size_t) n);
     rep_.match_ms = ms_since(tm);
     int64_t rb = blocks * grain_;
-    int64_t r = std::max(c_live, rb);
+    int64_t r = std::max(c_live, std::min(rb, cap));
     int64_t s = std::max<int64_t>(0, r - k_);
     const int64_t cost_replay = (r - s) + (n - r);
     const bool tip = tip_ok_ && tip_pos_ >= 1 && tip_pos_ <= cap && c >= tip_pos_;
@@ -271,11 +273,11 @@ int64_t BlockResume<E>::resume(const std::vector<int32_t>& ids) {
         if (got * grain_ < rb) {   // a block failed: the cache's part ends before it
             rb = got * grain_;
             if (rb <= c_live) j0 = 0, loaded.clear();
-            r = std::max(c_live, rb);
+            r = std::max(c_live, std::min(rb, cap));
             s = std::max<int64_t>(0, r - k_);
         }
-        rep_.from_cache = rb > c_live ? rb - j0 * grain_ : 0;
         rep_.from_live = rb > c_live ? j0 * grain_ : r;
+        rep_.from_cache = r - rep_.from_live;
     } else {
         rep_.from_live = r;
     }
