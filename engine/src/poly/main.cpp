@@ -2392,6 +2392,9 @@ void usage() {
                  "  --block-cache-mib N    RAM for the blocks (default 8192)\n"
                  "  --block-cache-disk-mib N   disk for the blocks (default 8192)\n"
                  "  --replay-tokens K      tokens read again to rebuild the state (default 128)\n"
+                 "  --block-states N       conversations taking turns whose exact states stay in RAM, up to\n"
+                 "                         three each, about 66 MB a state of Qwen3.6's (default 4; 0: none)\n"
+                 "  --block-state-turn 0|1 a state at the place a prompt's last turn begins too (default 1)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
                  "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
                  "                         once loaded, above the floor below, at most 8192)\n"
@@ -2522,6 +2525,7 @@ int main(int argc, char** argv) {
     std::string images, pinned, pin_dir;
     std::string block_dir;                                    // --block-cache
     long long block_mib = 8192, block_disk_mib = 8192, replay_tokens = 128;
+    int block_states = 4, block_state_turn = 1;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2556,6 +2560,8 @@ int main(int argc, char** argv) {
         else if (a == "--block-cache-mib") block_mib = std::atoll(val());
         else if (a == "--block-cache-disk-mib") block_disk_mib = std::atoll(val());
         else if (a == "--replay-tokens") replay_tokens = std::atoll(val());
+        else if (a == "--block-states") block_states = std::atoi(val());
+        else if (a == "--block-state-turn") block_state_turn = std::atoi(val());
         else if (a == "--pin-dir") pin_dir = val();
         else if (a == "--pin-cache-mib") cache.o.pin_mib = std::atoll(val());
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
@@ -2689,9 +2695,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --block-cache does not take --pinned-session or --pin-dir\n");
             return 2;
         }
-        if (block_mib < 0 || block_disk_mib < 0 || replay_tokens < 0) {
-            std::fprintf(stderr, "strata-poly: --block-cache-mib, --block-cache-disk-mib and --replay-tokens take 0 "
-                                 "or more\n");
+        if (block_mib < 0 || block_disk_mib < 0 || replay_tokens < 0 || block_states < 0 || block_state_turn < 0 ||
+            block_state_turn > 1) {
+            std::fprintf(stderr, "strata-poly: --block-cache-mib, --block-cache-disk-mib, --replay-tokens and "
+                                 "--block-states take 0 or more, --block-state-turn 0 or 1\n");
             return 2;
         }
         // the conversation cache stays out of it
@@ -2823,13 +2830,16 @@ int main(int argc, char** argv) {
             std::string why;
             if (!ss.block_cache->describe({key, engine.row_bytes(), 128}, why))
                 throw std::runtime_error("--block-cache " + block_dir + ": " + why);
-            ss.blocks = std::make_unique<strata::poly::BlockResume<Engine>>(engine, *ss.block_cache,
-                                                                            (int64_t) replay_tokens, stderr);
+            ss.blocks = std::make_unique<strata::poly::BlockResume<Engine>>(
+                engine, *ss.block_cache, (int64_t) replay_tokens, stderr, block_states, block_state_turn != 0);
             const size_t nz = ss.blocks->check_zero_state();
             std::fprintf(stderr, "strata-poly: block cache on: %s, RAM %lld MiB, disk %lld MiB, replay %lld tokens, "
                                  "%zu bytes a token's rows, %zu bytes of state; after reset() %zu of them are not "
-                                 "zero (the empty state at any place is load_state() of zeros)\n",
-                         key, block_mib, block_disk_mib, replay_tokens, engine.row_bytes(), engine.state_bytes(), nz);
+                                 "zero (the empty state at any place is load_state() of zeros); anchors for %d conversations "
+                                 "(up to %.0f MiB of RAM), at n-1, the end of the answer%s\n",
+                         key, block_mib, block_disk_mib, replay_tokens, engine.row_bytes(), engine.state_bytes(), nz,
+                         block_states, 3.0 * block_states * (engine.state_bytes() + 127.0 * engine.row_bytes()) / 1048576.0,
+                         block_state_turn ? " and at turn_at" : "");
         }
         int rc = 0;
         if (want_serve) {
