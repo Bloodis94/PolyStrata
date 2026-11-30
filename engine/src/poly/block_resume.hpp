@@ -156,6 +156,28 @@ public:
     /// The tokens resume() replayed: generate() counts them read, not reused.
     int64_t replayed() const { return rep_.replayed; }
 
+    // ---- --batch: Session::generate() reads every prompt in sequence 0, which this tracks; a batch slot's
+    // sequence is a copy of it that goes on writing with the others (Engine::step()).
+    /// The request resume() last took up, and where its rows came from a rebuilt state: what a slot copied from
+    /// sequence 0 carries.
+    uint64_t request_id() const { return req_; }
+    int64_t approx_from() const { return approx_from_; }
+    /// A request id for a slot whose prompt was read outside sequence 0 (a BCO read ahead).
+    uint64_t new_request_id() { return ++req_; }
+    /// Sequence 0 is about to hold another (a slot's copy, from_slot()).
+    void leave() { mark_.reset(); }
+    /// Sequence 0 holds `seq` now, the state at its end (copy_seq() of a slot's sequence).
+    void adopt(std::vector<int32_t> seq, int64_t approx) {
+        seq_ = std::move(seq);
+        state_ok_ = true;
+        approx_from_ = approx;
+        mark_.reset();
+    }
+    /// A batch slot's answer is done; the engine is bound to the slot's sequence, which holds `held` with the state at
+    /// its end.  Its whole blocks the cache does not have go to it (the answer's, written outside sequence 0), and
+    /// its end becomes an anchor of request `req` (the conversation's next turn, when the slot holds another by then).
+    void commit_slot(const std::vector<int32_t>& held, int64_t approx, uint64_t req);
+
     /// After an engine error: nothing in the engine is known.  The anchors stand on their own and stay.
     void drop() {
         seq_.clear();
@@ -236,7 +258,8 @@ private:
         while (i < n && a[i] == b[i]) ++i;
         return (int64_t) i;
     }
-    bool put_block(const std::vector<kvc::BlockId>& chain, int64_t j);
+    bool put_block(const std::vector<kvc::BlockId>& chain, int64_t j) { return put_block(chain, j, approx_from_); }
+    bool put_block(const std::vector<kvc::BlockId>& chain, int64_t j, int64_t approx);
     void read_tokens(const int32_t* t, int64_t n) {
         for (int64_t i = 0; i < n;) {
             const int64_t m = std::min<int64_t>(n - i, e_.max_read());
@@ -268,7 +291,12 @@ private:
         return std::make_shared<std::vector<uint8_t>>(e_.state_bytes());
     }
     /// The state at `at` of the live sequence (its first `at` tokens, whose rows the engine has) becomes an anchor.
-    void take_anchor(int64_t at, std::shared_ptr<std::vector<uint8_t>> st, const char* kind);
+    void take_anchor(int64_t at, std::shared_ptr<std::vector<uint8_t>> st, const char* kind) {
+        take_anchor(seq_, at, std::move(st), kind, approx_from_, req_);
+    }
+    /// The same for the bound sequence holding `toks`, as request `req`'s.
+    void take_anchor(const std::vector<int32_t>& toks, int64_t at, std::shared_ptr<std::vector<uint8_t>> st,
+                     const char* kind, int64_t approx, uint64_t req);
     /// Whether the request (its chain of whole blocks) starts with the anchor's tokens.
     bool fits(const Anchor& a, const std::vector<int32_t>& ids, const std::vector<kvc::BlockId>& chain) const {
         const int64_t j = a.pos / grain_;
@@ -358,27 +386,29 @@ private:
 };
 
 template<class E>
-void BlockResume<E>::take_anchor(int64_t at, std::shared_ptr<std::vector<uint8_t>> st, const char* kind) {
-    if (max_slots_ == 0 || at < 1 || at > (int64_t) seq_.size()) {
+void BlockResume<E>::take_anchor(const std::vector<int32_t>& toks, int64_t at, std::shared_ptr<std::vector<uint8_t>> st,
+                                 const char* kind, int64_t approx, uint64_t req) {
+    if (max_slots_ == 0 || at < 1 || at > (int64_t) toks.size()) {
         if (st) spare_.push_back(std::move(st));
         return;
     }
     Anchor a;
     a.pos = at;
     const int64_t j = at / grain_;
-    if (j > 0) a.last_block = p_.chain(seq_.data(), (size_t) (j * grain_)).back();
-    a.tail.assign(seq_.begin() + j * grain_, seq_.begin() + at);
+    if (j > 0) a.last_block = p_.chain(toks.data(), (size_t) (j * grain_)).back();
+    a.tail.assign(toks.begin() + j * grain_, toks.begin() + at);
     a.tail_rows.resize(a.tail.size() * row_);
     if (!a.tail.empty()) e_.save_rows(j * grain_, (int64_t) a.tail.size(), a.tail_rows.data());
     a.state = std::move(st);
-    a.approx = approx_from_;
+    a.approx = approx;
     a.stamp = ++clock_;
-    a.req = req_;
+    a.req = req;
     a.kind = kind;
-    if (!slot(req_)) {
-        slots_.push_back({req_});
+    if (!slot(req)) {
+        slots_.push_back({req});
         // the slot this request went on from: superseded when this is the only one that did
-        if (Slot* p = parent_ != 0 ? slot(parent_) : nullptr) p->superseded = p->uses == 1;
+        if (req == req_)
+            if (Slot* p = parent_ != 0 ? slot(parent_) : nullptr) p->superseded = p->uses == 1;
     }
     // one anchor per place of a sequence: an older one for the same tokens goes
     for (auto it = anchors_.begin(); it != anchors_.end();) {
@@ -399,7 +429,7 @@ void BlockResume<E>::take_anchor(int64_t at, std::shared_ptr<std::vector<uint8_t
             for (const Slot& x : slots_) {
                 if (x.superseded != sup) continue;
                 ++count;
-                if (x.req == req_ || (x.req == parent_ && !x.superseded)) continue;
+                if (x.req == req_ || x.req == req || (x.req == parent_ && !x.superseded)) continue;
                 uint64_t st = 0;
                 for (const Anchor& y : anchors_)
                     if (y.req == x.req) st = std::max(st, y.stamp);
@@ -410,7 +440,31 @@ void BlockResume<E>::take_anchor(int64_t at, std::shared_ptr<std::vector<uint8_t
         }
     }
     while (spare_.size() > 2) spare_.pop_back();   // a buffer or two for the next request's states, no more
-    ++rep_.anchors_taken;
+    if (req == req_) ++rep_.anchors_taken;
+}
+
+template<class E>
+void BlockResume<E>::commit_slot(const std::vector<int32_t>& held, int64_t approx, uint64_t req) {
+    const Clock::time_point t0 = Clock::now();
+    const int64_t blocks = (int64_t) held.size() / grain_;
+    size_t put = 0;
+    if (blocks > 0) {
+        const std::vector<kvc::BlockId> chain = p_.chain(held.data(), (size_t) (blocks * grain_));
+        for (int64_t j = 0; j < blocks; ++j) put += put_block(chain, j, approx) ? 1 : 0;
+    }
+    const double put_ms = ms_since(t0);
+    bool end = false;
+    const Clock::time_point t1 = Clock::now();
+    if (max_slots_ > 0 && req != 0 && !held.empty() && e_.pos() == (int64_t) held.size()) {
+        std::shared_ptr<std::vector<uint8_t>> st = state_buffer();
+        e_.save_state(st->data());
+        take_anchor(held, (int64_t) held.size(), std::move(st), "end", approx, req);
+        end = true;
+    }
+    if (log_)
+        std::fprintf(log_, "strata-poly: block cache: batch slot answer done: %zu tokens held, %zu new blocks in %.1f ms, "
+                           "end anchor %s in %.1f ms, %zu anchors for %zu conversations\n",
+                     held.size(), put, put_ms, end ? "taken" : "not taken", ms_since(t1), anchors_.size(), slots());
 }
 
 template<class E>
@@ -594,11 +648,11 @@ void BlockResume<E>::commit() {
 }
 
 template<class E>
-bool BlockResume<E>::put_block(const std::vector<kvc::BlockId>& chain, int64_t j) {
+bool BlockResume<E>::put_block(const std::vector<kvc::BlockId>& chain, int64_t j, int64_t approx) {
     if (p_.has(chain[(size_t) j])) return false;
     auto rows = kvc::make_rows((size_t) grain_ * row_);
     e_.save_rows(j * grain_, grain_, rows->data());
-    const uint8_t flags = approx_from_ >= 0 && (j + 1) * grain_ > approx_from_ ? kvc::kFromReplay : 0;
+    const uint8_t flags = approx >= 0 && (j + 1) * grain_ > approx ? kvc::kFromReplay : 0;
     p_.put(chain[(size_t) j], j ? chain[(size_t) j - 1] : kvc::BlockId{}, (uint32_t) j, flags, std::move(rows));
     rep_.put_from_replay += flags ? 1 : 0;
     return true;

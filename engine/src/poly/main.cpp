@@ -914,6 +914,9 @@ struct Slot {
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     Clock::time_point t0;
+    // --block-cache: the request whose anchors its answer's end joins, and where its rows came from a rebuilt state
+    uint64_t block_req = 0;
+    int64_t block_approx = -1;
 };
 
 // What a session file is bound to: this engine version, the model's files (each one's size, first and last MiB,
@@ -1288,7 +1291,23 @@ int serve(Session& ss) {
     std::vector<Sampler> samplers(slots.size());
     std::vector<int> seqs, kept, row_of;
     std::vector<int32_t> feed, guess, picked;
-    std::vector<size_t> which;
+    std::vector<size_t> which, finished;
+    // --block-cache: a slot's answer is done: its sequence's new blocks to the cache and its end as an anchor (the
+    // engine bound to that sequence meanwhile).  Errors stay here: the answer is given already.
+    const auto block_slots_done = [&] {
+        if (!ss.blocks) return;
+        const int home = engine.bound();
+        for (size_t b : finished) {
+            try {
+                engine.bind((int) b + 1);
+                ss.blocks->commit_slot(slots[b].held, slots[b].block_approx, slots[b].block_req);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: block cache: slot %zu: %s\n", b, e.what());
+            }
+        }
+        finished.clear();
+        engine.bind(home);
+    };
     const auto step = [&] {
         seqs.clear();
         feed.clear();
@@ -1378,6 +1397,7 @@ int serve(Session& ss) {
                 if (fin) {
                     std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
                     sl.active = false;
+                    finished.push_back(which[i]);
                 }
                 return fin == nullptr;
             };
@@ -1401,6 +1421,7 @@ int serve(Session& ss) {
             }
         }
         std::fflush(stdout);
+        block_slots_done();
         return true;
     };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
@@ -1412,16 +1433,18 @@ int serve(Session& ss) {
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
-        size_t best = slots.size(), most = common(ss.kept.seq());
+        size_t best = slots.size(), most = common(ss.blocks ? ss.blocks->seq() : ss.kept.seq());
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
         }
         if (best == slots.size()) return;
         engine.bind(0);
-        ss.kept.leave();
+        if (ss.blocks) ss.blocks->leave();
+        else ss.kept.leave();
         engine.copy_seq((int) best + 1, 0);
-        ss.kept.adopt(slots[best].held);
+        if (ss.blocks) ss.blocks->adopt(slots[best].held, slots[best].block_approx);
+        else ss.kept.adopt(slots[best].held);
     };
     // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
     // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
@@ -1895,7 +1918,11 @@ int serve(Session& ss) {
             if (r.gave_way >= 0) {
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
-                slots[(size_t) gives_to].held = ss.kept.seq();
+                slots[(size_t) gives_to].held = ss.blocks ? ss.blocks->seq() : ss.kept.seq();
+                if (ss.blocks) {
+                    slots[(size_t) gives_to].block_req = ss.blocks->request_id();
+                    slots[(size_t) gives_to].block_approx = ss.blocks->approx_from();
+                }
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
             }
         } catch (const std::exception& e) {
@@ -1950,7 +1977,11 @@ int serve(Session& ss) {
             sl = Slot{};
             try {
                 if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
-                sl.held = ahead ? ids : ss.kept.seq();
+                sl.held = ahead ? ids : ss.blocks ? ss.blocks->seq() : ss.kept.seq();
+                if (ss.blocks) {
+                    sl.block_req = ahead ? ss.blocks->new_request_id() : ss.blocks->request_id();
+                    sl.block_approx = ahead ? -1 : ss.blocks->approx_from();
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
@@ -2651,10 +2682,6 @@ int main(int argc, char** argv) {
     if (!block_dir.empty()) {
         if (!want_serve) {
             std::fprintf(stderr, "strata-poly: --block-cache is for --serve\n");
-            return 2;
-        }
-        if (o.batch > 0) {
-            std::fprintf(stderr, "strata-poly: --block-cache does not take --batch (one sequence at a time)\n");
             return 2;
         }
         if (!pinned.empty() || !pin_dir.empty()) {
