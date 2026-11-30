@@ -226,6 +226,52 @@ int main(int argc, char** argv) {
         (void) rx, (void) ry;   // x and y, idle for twelve requests, are the least recently used: they may go
     }
 
+    // ---- --batch: the answer is written in a slot's sequence, which the tracker does not see; when it is done,
+    // commit_slot() puts its blocks and takes its end, and the conversation's next turn, after another one, resumes
+    // there (the fake engine's one sequence stands for the slot's)
+    {
+        FakeEngine e;
+        auto c = cache(root + "/slot");
+        BR b(e, *c, 128, nullptr, 4, false);
+        const auto base = cat(doc(2000, 41), ASSIST);
+        Result r = request(e, b, base, 2000, 1, 1);   // GEN 1: the prompt and its first token, picked, not fed
+        std::vector<int32_t> held = base;
+        int32_t t = r.answer[0];
+        std::mt19937 g(5);
+        for (int k = 0; k < 300; ++k) {   // the slot feeds its tokens (Engine::step())
+            e.read(&t, 1);
+            held.push_back(t);
+            t = (int32_t) (g() % 1000 + 5);
+        }
+        b.commit_slot(held, b.approx_from(), b.request_id());
+        CHECK(c->match(held.data(), held.size()) == held.size() / 128);   // the answer's blocks too
+        request(e, b, cat(doc(900, 42), ASSIST), 900, 5, 2);           // another conversation
+        const auto next = cat(cat(held, USER), cat(doc(20, 43), ASSIST));
+        Result n = request(e, b, next, 0, 5, 3);
+        CHECK(std::string(n.way) == "anchor");
+        CHECK(n.r == (int64_t) held.size());
+        CHECK(n.exact && n.rows_ok);
+        // adopt(): sequence 0 takes a slot's copy, and a prompt that goes on from it reads only what is new
+        FakeEngine e2;
+        auto c2 = cache(root + "/adopt");
+        BR b2(e2, *c2, 128, nullptr, 4, false);
+        Result r2 = request(e2, b2, base, 2000, 1, 1);
+        std::vector<int32_t> held2 = base;
+        int32_t t2 = r2.answer[0];
+        for (int k = 0; k < 50; ++k) {
+            e2.read(&t2, 1);
+            held2.push_back(t2);
+            t2 = (int32_t) (k + 7);
+        }
+        b2.leave();
+        b2.adopt(held2, -1);
+        const auto next2 = cat(cat(held2, USER), cat(doc(20, 44), ASSIST));
+        Result n2 = request(e2, b2, next2, 0, 5, 4);
+        CHECK(std::string(n2.way) == "extend");
+        CHECK(n2.read == (int64_t) (next2.size() - held2.size()));
+        CHECK(n2.exact && n2.rows_ok);
+    }
+
     // ---- the same request again: the anchor at n-1, one token read
     {
         FakeEngine e;
