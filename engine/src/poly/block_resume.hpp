@@ -12,7 +12,10 @@
 // that take turns each find theirs.  An anchor at place p holds the state at p, the id of the block before p and
 // the tokens and rows of the part block [128 * (p / 128), p), so it needs nothing of the engine's live sequence:
 // the rows before it come from the cache's blocks.  Each request takes up to three: at the place its last turn
-// begins (turn_at, which the server sends), written by the engine inside the prompt's read; at its prompt's n-1
+// begins (turn_at, which the server sends), written by the engine inside the prompt's read, only under
+// --block-state-turn 1 (the engine breaks the read there: LFM2.5's prefill 5-9% slower at 16-32K, and Claude
+// Code's requests on it never resumed from one; a template that writes the last turn again, as Clover's, needs
+// it); at its prompt's n-1
 // (save_state() before the last token), for the same request again; at the end of its answer (save_state() after
 // DONE), for the conversation's next turn when another came in between.  A request's anchors go together, as a
 // slot.  A slot that one later request went on from (its conversation's next turn) is superseded; one that two or
@@ -71,7 +74,7 @@ public:
     /// replay_tokens: K.  states: conversations (requests) whose anchors are kept, up to three each (0: none).
     /// turn_states: an anchor at turn_at too.
     BlockResume(E& e, kvc::KvCacheProvider& p, int64_t replay_tokens, FILE* log, int states = 4,
-                bool turn_states = true)
+                bool turn_states = false)
         : e_(e), p_(p), k_(replay_tokens), log_(log), row_(e.row_bytes()), grain_(128),
           max_slots_(states < 0 ? 0 : (size_t) states), turn_states_(turn_states && states > 0) {
         zero_.assign(e_.state_bytes(), 0);

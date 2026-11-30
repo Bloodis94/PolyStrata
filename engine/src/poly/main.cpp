@@ -2394,7 +2394,9 @@ void usage() {
                  "  --replay-tokens K      tokens read again to rebuild the state (default 128)\n"
                  "  --block-states N       conversations taking turns whose exact states stay in RAM, up to\n"
                  "                         three each, about 66 MB a state of Qwen3.6's (default 4; 0: none)\n"
-                 "  --block-state-turn 0|1 a state at the place a prompt's last turn begins too (default 1)\n"
+                 "  --block-state-turn 0|1 a state at the place a prompt's last turn begins too (default 0: the\n"
+                 "                         engine breaks the prompt's read there, 5-9%% slower; for a template that\n"
+                 "                         writes the last turn again otherwise, as Clover's)\n"
                  "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
                  "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
                  "                         once loaded, above the floor below, at most 8192)\n"
@@ -2525,7 +2527,7 @@ int main(int argc, char** argv) {
     std::string images, pinned, pin_dir;
     std::string block_dir;                                    // --block-cache
     long long block_mib = 8192, block_disk_mib = 8192, replay_tokens = 128;
-    int block_states = 4, block_state_turn = 1;
+    int block_states = 4, block_state_turn = 0;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
