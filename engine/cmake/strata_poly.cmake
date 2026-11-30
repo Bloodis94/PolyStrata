@@ -239,6 +239,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # the --block-cache tier without a GPU: poly_block_cache_test [DIR]
   add_executable(poly_block_cache_test src/poly/block_cache_test.cpp src/poly/block_cache.cpp)
   target_link_libraries(poly_block_cache_test PRIVATE Threads::Threads)
+  # the --block-cache resume (anchors, replay) on a fake engine, without a GPU: poly_block_resume_test [DIR]
+  add_executable(poly_block_resume_test src/poly/block_resume_test.cpp src/poly/block_cache.cpp)
+  target_link_libraries(poly_block_resume_test PRIVATE Threads::Threads)
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)
