@@ -1397,7 +1397,7 @@ int serve(Session& ss) {
                 if (fin) {
                     std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
                     sl.active = false;
-                    finished.push_back(which[i]);
+                    if (ss.blocks) finished.push_back(which[i]);
                 }
                 return fin == nullptr;
             };
@@ -2342,9 +2342,10 @@ void usage() {
                  "                         0 = a prompt is read from its start unless it goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
-                 "  --block-cache DIR      in place of the conversation cache: a tree of 128-token blocks of\n"
-                 "                         attention rows, in RAM and in DIR (kept across runs); a request resumes\n"
-                 "                         from it by replaying --replay-tokens tokens to rebuild the state\n"
+                 "  --block-cache DIR      proof of concept, Linux builds only: in place of the conversation cache,\n"
+                 "                         a tree of 128-token blocks of attention rows, in RAM and in DIR (kept\n"
+                 "                         across runs); a request resumes from it by replaying --replay-tokens\n"
+                 "                         tokens to rebuild the state\n"
                  "  --block-cache-mib N    RAM for the blocks (default 8192)\n"
                  "  --block-cache-disk-mib N   disk for the blocks (default 8192)\n"
                  "  --replay-tokens K      tokens read again to rebuild the state (default 128)\n"
@@ -2679,6 +2680,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+#ifndef STRATA_POLY_BLOCK_CACHE
+    if (!block_dir.empty()) {
+        std::fprintf(stderr, "strata-poly: --block-cache is in Linux builds only\n");
+        return 2;
+    }
+#endif
     if (!block_dir.empty()) {
         if (!want_serve) {
             std::fprintf(stderr, "strata-poly: --block-cache is for --serve\n");
@@ -2810,6 +2817,7 @@ int main(int argc, char** argv) {
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+#ifdef STRATA_POLY_BLOCK_CACHE
         if (!block_dir.empty()) {
             strata::kvc::BlockCacheOptions bo;
             bo.dir = block_dir;
@@ -2835,6 +2843,7 @@ int main(int argc, char** argv) {
                          block_states, 3.0 * block_states * (engine.state_bytes() + 127.0 * engine.row_bytes()) / 1048576.0,
                          block_state_turn ? " and at turn_at" : "");
         }
+#endif
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
