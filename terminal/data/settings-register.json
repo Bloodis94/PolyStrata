@@ -3293,6 +3293,113 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BLOCK_SEEN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/block_resume.hpp",
+     "line": 83,
+     "backend": "cuda-hip",
+     "fn": "env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1128"
+   ],
+   "first_commit": "4f04d6ad8a",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "93eb618503",
+   "last_date": "2026-12-07",
+   "status": "research",
+   "owner": "poly",
+   "note": "[reviewed] measuring only: =1 with --block-cache adds a log line per request with how many of its tokens an earlier sequence had; keeps every earlier sequence's tokens in RAM (engine/src/poly/block_resume.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BLOCK_TIP_TWICE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/block_resume.hpp",
+     "line": 84,
+     "backend": "cuda-hip",
+     "fn": "env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1130"
+   ],
+   "first_commit": "5900cb6733",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "93eb618503",
+   "last_date": "2026-12-07",
+   "status": "research",
+   "owner": "poly",
+   "note": "[reviewed] measuring only: =1 with --block-cache saves the state at a prompt's last token a second time and logs that copy's time (engine/src/poly/block_resume.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BLOCK_VERIFY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/block_resume.hpp",
+     "line": 82,
+     "backend": "cuda-hip",
+     "fn": "env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1128",
+    "docs/DETAILS.md:1140",
+    "docs/DETAILS.md:1150"
+   ],
+   "first_commit": "5900cb6733",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "93eb618503",
+   "last_date": "2026-12-07",
+   "status": "research",
+   "owner": "poly",
+   "note": "[reviewed] measuring only: =1 with --block-cache compares the loaded rows byte for byte after each resume and logs the result (engine/src/poly/block_resume.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CACHE_DIR",
    "backends": [
     "sycl"

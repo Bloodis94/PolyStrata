@@ -1084,6 +1084,81 @@ and in 0.32 s with the file in it, where reading the prompt from its start took 
 last token and wrote the 64 tokens the first engine wrote without a restore. After a file with one bit changed was
 refused, the engine wrote what a new engine writes for the same prompt.
 
+### strata-poly block cache (proof of concept)
+
+`strata-poly --block-cache DIR` is a proof of concept, off by default and in Linux builds only. Setup does not
+write it; add it to the `"args"` of a model's run config (`terminal/strata-<model>.json`) to try it. Without it the
+engine works as before.
+
+It takes the place of the conversation cache: with it, `--conversation-cache-mib` is ignored. The engine keeps the
+attention rows of every prompt and answer in blocks of 128 tokens, in RAM and in files in `DIR`. A block is named by
+the hash of every token up to its end, so conversations that start with the same text share their first blocks, and
+a block is stored once. The files stay across restarts. Blocks of another model, engine version, `--kv` or row size
+go to a folder of their own inside `DIR`.
+
+The recurrent state (the part of a hybrid model that is not attention rows) is not stored with the blocks. To go on
+from a block, the engine reads the last `--replay-tokens` tokens before it again from an empty state, then puts the
+exact rows of those tokens back. In the measurements below, every request that was checked for it (38 in each
+replay of a Claude Code session, the 30 resumes in a row) read at most its new tokens, plus 127, plus
+`--replay-tokens`. The state rebuilt this way is close to the exact one, not equal to it, so answers after such a
+resume can differ from the answers without the block cache. For conversations that take turns, the engine also
+keeps exact states in RAM (anchors): at the last token of a prompt, for the same request again, and at the end of an
+answer, for the next turn after another conversation came in between. A request takes the way that reads fewer
+tokens. It works with `--batch` (the config's `"parallel"`).
+
+| Option | Default | What it does |
+| --- | ---: | --- |
+| `--block-cache DIR` | off | turn the block cache on, with its files in `DIR`; `--serve` only |
+| `--block-cache-mib N` | 8192 | RAM for blocks; the least recently used leave RAM first, and the ones on disk are read back from there |
+| `--block-cache-disk-mib N` | 8192 | disk for blocks; when it is full, new blocks stay in RAM only. Nothing is deleted from the disk: remove `DIR` to start again |
+| `--replay-tokens K` | 128 | tokens read again to rebuild the state |
+| `--block-states N` | 4 | conversations whose exact states stay in RAM, up to three states each; `0` = none (every resume reads `K` tokens again). A state of Qwen3.6 is about 63 MiB, of LFM2.5 480 KiB |
+| `--block-state-turn 0\|1` | 0 | also keep the state where a prompt's last turn begins. It splits the prompt's read there, which costs prefill speed; for a chat template that writes the last turn again, as Clover's does |
+
+Not with `--pinned-session`, `--pin-dir`, pictures or session files (`SAVE`, `RESTORE`, `PIN`, `UNPIN`): the engine
+refuses them. A Windows or Mac build refuses `--block-cache` at the start. The engine's log has two lines for each
+request (the way it resumed, the tokens it read and the times; the anchors it holds) and one for each batch slot's
+answer.
+
+For developers: the cache is `engine/src/poly/kv_cache_provider.hpp` (the interface between the engine and a cache of
+rows), `block_cache.hpp` and `block_cache.cpp` (the block tree, its disk files, a writer thread and a fetcher thread)
+and `block_resume.hpp` (how a request resumes). `poly_block_cache_test [DIR]` and `poly_block_resume_test [DIR]` run
+without a GPU (default `DIR`: a folder in `/dev/shm`); each test deletes its `DIR` at its start and at its end, so
+give it an empty folder of its own. Three settings are for measuring, and only add work and log lines:
+`STRATA_BLOCK_VERIFY=1` compares the rows byte for byte after each resume, `STRATA_BLOCK_SEEN=1` logs how many tokens
+of a request an earlier request already had (it keeps every earlier sequence's tokens in RAM), and
+`STRATA_BLOCK_TIP_TWICE=1` saves the state at a prompt's last token a second time and logs how long the copy took.
+
+Measured on one machine: a Tesla V100-SXM2 16 GB, 12 vCPUs, 98 GB of RAM, a hard disk, Linux, CUDA 12.9. The
+engine was a build of these changes on an earlier strata-poly revision with a fork's V100 patches; the numbers were
+not measured again on this revision. One run of each unless a range is given:
+
+- Tiel Coder 35B-A3B UD-Q4_K_XL, 23 questions on 3 documents and 3 requests for an `Edit` tool call, each asked
+  after a resume that rebuilt the state: 22 of 23 and 3 of 3 right with `--replay-tokens` 64, 128 and 256, as with
+  the exact state; 21 of 23 and 3 of 3 with 32. Thirty resumes in a row, each from the state the one before rebuilt
+  with `--replay-tokens 128`: 8 of 8 right after the 1st, the 10th and the 30th. In 160 resumes with
+  `STRATA_BLOCK_VERIFY=1` the rows were the same byte for byte.
+- The same model after a restart of the engine: a 16,700-token prompt went on from 130 blocks (357 MiB) read from
+  the disk in 463 ms; the prompt took 1.21 s, where reading it took 8.6 s. That read is faster than the hard disk
+  can go, so the virtual machine's host most likely had the file in its cache: a cold disk was not tested.
+- LFM2.5-24B-A2B (AtomicChat's Uncensored AD-Q4_K_M; the block cache's run config had `--block-cache-mib 16384
+  --block-cache-disk-mib 8000`), a replay of 102 requests from a Claude Code session (3.64 million prompt tokens):
+  with the conversation cache (`auto`: 8192 MiB, 4 conversations) 254,850 tokens read and 188.7 s of prompt time;
+  with the block cache and anchors (`--block-state-turn 1`, from which no request of the replay resumed) 154,025
+  tokens and 124.0 s; the same with `"parallel": 2`, 124.4 s. In the part where two conversations alternated (16
+  requests), the block cache read 213 + 239 tokens where the conversation cache read 5,973 + 8.
+- The same model, three agents taking turns for 30 requests, with `STRATA_BLOCK_VERIFY=1`: after the first round,
+  5,960 tokens read with `--block-states 0`, 2,486 with the default and 738 with `--block-state-turn 1` (prompt time
+  21.8, 12.6 and 9.7 s). One of the three agents had a chat template that writes the last turn again.
+  `--block-state-turn 1` cost 5 to 9% of prefill speed at 16K and 32K tokens (16K: 2,226-2,273 tokens/s in place of
+  2,462-2,501).
+- The same model, prompts read with nothing to reuse, three runs each, tokens/s with the block cache
+  (`--block-state-turn 0`) and without it: 16K tokens, prefill 2,462-2,501 and 2,352-2,424, decode 151-161 and
+  158-163; 32K tokens, prefill 2,030-2,048 and 2,009-2,043, decode 137-142 and 140-143.
+
+Not tested: AMD (HIP), Windows and Mac builds, `--layer-split`, `--basinkv`, `--kv-resident`, and the models not
+named above.
+
 ### The web page (Monitor, Requests, Images, Experts, About)
 
 Open the server's address in a browser to watch the model. Everything in it runs from the server's own files: no CDN, no
