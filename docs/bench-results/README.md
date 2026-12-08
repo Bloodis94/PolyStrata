@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 225 folders and 3 loose files, 4369 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 226 folders and 3 loose files, 4390 files in all.
 
 
 ## 2026-09
@@ -250,6 +250,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-07-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs](2026-12-07-community-rx-7900-xtx-qwen4-35b-a3b-ista-iq3-xxs/) | Community benchmark on AMD Radeon RX 7900 XTX | 13 |
 | [2026-12-07-rx6700xt-poly12-hip](2026-12-07-rx6700xt-poly12-hip/) | Community benchmark on AMD Radeon RX 6700 XT | 320 |
 | [2026-12-08-community-qwen4-iq2-s-censorbench-qa](2026-12-08-community-qwen4-iq2-s-censorbench-qa/) | Community benchmark: Qwen4-35B-A3B GSQ-RCO IQ2_S - censorbench and QA open-ended, base vs abliterated | 1 |
+| [2026-12-08-community-radeon-780m](2026-12-08-community-radeon-780m/) | Radeon 780M / 32 GB DDR5 UMA — Qwen4 35B-A3B IQ4_XS, 256K and PLE Direct | 21 |
 | [2026-12-08-community-rtx-4080-laptop-gpu-qwen4-35b-a3b-ista-iq3-xxs](2026-12-08-community-rtx-4080-laptop-gpu-qwen4-35b-a3b-ista-iq3-xxs/) | Community benchmark: RTX 4080 Laptop 12 GB — Qwen4-35B-A3B ISTA GSQ-RCO IQ3_XXS on poly.12 | 3 |
 
 ## Loose files
